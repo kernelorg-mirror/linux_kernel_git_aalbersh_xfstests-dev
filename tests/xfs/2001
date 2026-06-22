@@ -1,0 +1,77 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Red Hat.  All Rights Reserved.
+#
+# FS QA Test No. 2001
+#
+# Test that xfs_metadump preserves fsverity metadata (extents post EOF).
+#
+. ./common/preamble
+_begin_fstest auto quick verity metadump
+
+# Override the default cleanup function.
+_cleanup()
+{
+	cd /
+	_restore_fsverity_signatures
+	_xfs_cleanup_verify_metadump
+	rm -rf $tmp.*
+}
+
+# Import common functions.
+. ./common/filter
+. ./common/verity
+. ./common/populate
+. ./common/metadump
+
+_require_scratch_verity
+_disable_fsverity_signatures
+_require_command "$XFS_MDRESTORE_PROG" "xfs_mdrestore"
+_require_scratch_xfs_mdrestore
+_require_loop
+_xfs_setup_verify_metadump
+
+_scratch_mkfs_verity >> $seqres.full
+_scratch_populate nofill >> $seqres.full
+
+# The verity files created by _scratch_populate.
+verity_files=(
+	"$SCRATCH_MNT/verity"
+	"$SCRATCH_MNT/sparse_verity"
+	"$SCRATCH_MNT/salted_verity"
+)
+
+# Record the fsverity metadata extent counts on the original filesystem so
+# that each restored filesystem can be compared against it.  This makes the
+# test independent of the filesystem block size and of the allocation layout.
+_scratch_mount
+for vfile in "${verity_files[@]}"; do
+	echo "$vfile: $(_fsv_count_extents_past_eof "$vfile") extents past EOF" \
+		>> $tmp.baseline
+done
+_scratch_unmount
+
+extra_test() {
+	local vfile
+
+	for vfile in "${verity_files[@]}"; do
+		echo "$vfile: $(_fsv_count_extents_past_eof "$vfile") extents past EOF" \
+			>> $tmp.extents
+	done
+}
+
+: > $tmp.extents
+_xfs_verify_metadumps '-o' extra_test
+
+# Every metadump format must preserve the fsverity metadata extents.  Print
+# one line per file instead of the counts so that the golden output does not
+# depend on the filesystem block size or on how many metadump formats are
+# verified.
+[ "$(sort -u $tmp.extents)" = "$(sort -u $tmp.baseline)" ] || \
+	_fail "metadump did not preserve the fsverity extents"
+for vfile in "${verity_files[@]}"; do
+	echo "$vfile: fsverity extents preserved"
+done | _filter_scratch
+
+# success, all done
+_exit 0

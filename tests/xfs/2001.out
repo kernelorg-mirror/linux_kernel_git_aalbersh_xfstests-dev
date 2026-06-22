@@ -1,0 +1,4 @@
+QA output created by 2001
+SCRATCH_MNT/verity: fsverity extents preserved
+SCRATCH_MNT/sparse_verity: fsverity extents preserved
+SCRATCH_MNT/salted_verity: fsverity extents preserved
