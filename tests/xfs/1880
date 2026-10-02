@@ -69,23 +69,24 @@ cat_victim() {
 	$XFS_IO_PROG -r -c 'pread -q 0 4096' "$VICTIM_FILE" 2>&1 | _filter_scratch
 }
 
-# Return the block device that holds the data-fork blocks of $VICTIM_FILE.
-# For an xfs realtime file the data; otherwise scratch device.
-victim_device() {
-	local device=$SCRATCH_DEV
+# Print the file block offset of the fsverity descriptor of $VICTIM_FILE.
+# The filesystem must be unmounted.
+get_descriptor_block() {
+	local descblk
 
-	$XFS_IO_PROG -r -c 'stat -v' "$VICTIM_FILE" | grep -q -w realtime && \
-		device=$SCRATCH_RTDEV
-	echo "$device"
+	descblk=$(_scratch_xfs_get_metadata_field v3.verity_desc_dblock "path /a")
+	[[ "$descblk" =~ ^[0-9]+$ ]] || _fail "cannot find fsverity descriptor block"
+	echo "$descblk"
 }
 
 echo "Part 1: Delete the fsverity descriptor" | tee -a $seqres.full
 create_victim
 _scratch_unmount
-# We assume that we only have one extent and the second one is merkle tree +
-# fsverity descriptor (merkle tree is actually just root hash). The last block
-# is always fsverity descriptor. Without signature descriptor should always fit
-# into one fs block
+# We assume that the file has only two extents: bmx[0] is the file data and
+# bmx[1] holds the fsverity metadata.  The merkle tree of a 3-byte file is
+# empty (the root hash is part of the descriptor), so bmx[1] contains only the
+# fsverity descriptor, which without a signature always fits into one fs
+# block.  Shrink the extent count to make the descriptor disappear.
 extent_count=$(_scratch_xfs_db -x -c "path /a" -c 'p core.nextents' | \
 	cut -d' ' -f3)
 _scratch_xfs_db -x -c "path /a" \
@@ -103,10 +104,17 @@ run_scrub -n
 echo "Part 3: Corrupt the fsverity descriptor" | tee -a $seqres.full
 create_victim
 blksize=$(_get_block_size $SCRATCH_MNT)
-device=$(victim_device)
 _scratch_unmount
-block=$(_scratch_xfs_db -x -c "path /a" -c 'p u3.bmx[1].startblock' | cut -d' ' -f3)
-dd if=/dev/random of=$device bs=1 seek=$(( $block*$blksize )) count=8 > /dev/null 2>&1
+# The fsverity descriptor is written at the first 64k boundary after the end
+# of the merkle tree, and its size is stored as a big-endian __be32 in the last
+# 4 bytes of the last extent (see xfs_fsverity_get_descriptor()).  The merkle
+# tree of such a small file is empty (the root hash is part of the descriptor)
+# and there is no signature, so the descriptor and its size field share the
+# last block of bmx[1].  Corrupt the size to an out-of-range value so the
+# kernel marks the inode sick and xfs_scrub reports inode record corruption.
+descblk=$(get_descriptor_block)
+_scratch_xfs_db -x -c "path /a" -c "dblock $descblk" \
+	-c "write fill 0xff $((blksize - 4)) 4" >> $seqres.full
 _scratch_mount
 cat_victim
 run_scrub -n
@@ -114,6 +122,8 @@ run_scrub -n
 echo "Part 4: Run repair to clear XFS_DIFLAG2_VERITY" | tee -a $seqres.full
 run_scrub
 cat_victim
+[ $(_fsv_count_extents_past_eof $VICTIM_FILE) -eq 0 ] && \
+	echo "extents past EOF freed"
 run_scrub -n
 
 echo "Part 5: Corrupt the fsverity file data" | tee -a $seqres.full
@@ -127,6 +137,8 @@ run_scrub -n
 echo "Part 6: Run repair which will not help" | tee -a $seqres.full
 run_scrub
 cat_victim
+[ $(_fsv_count_extents_past_eof $VICTIM_FILE) -gt 0 ] && \
+	echo "extents past EOF retained"
 run_scrub -n
 
 echo "Part 7: Corrupt a merkle tree block" | tee -a $seqres.full
@@ -138,18 +150,19 @@ run_scrub -n
 echo "Part 8: Run repair which will not help" | tee -a $seqres.full
 run_scrub
 cat_victim
+[ $(_fsv_count_extents_past_eof $VICTIM_FILE) -gt 0 ] && \
+	echo "extents past EOF retained"
 run_scrub -n
 
 echo "Part 9: Corrupt the fsverity salt" | tee -a $seqres.full
 create_victim
-device=$(victim_device)
 _scratch_unmount
-block=$(_scratch_xfs_db -x -c "path /a" -c 'p u3.bmx[1].startblock' | \
-	cut -d' ' -f3)
-printf '\x08' | dd of=$device bs=1 seek=$(( $block*$blksize+3 )) count=1 \
-	> /dev/null 2>&1
-dd if=/dev/random of=$device bs=1 seek=$(( $block*$blksize+80 )) count=8 \
-	> /dev/null 2>&1
+# The fsverity salt lives in the descriptor (salt_size at offset 3, salt at
+# offset 80).  Any change of the salt invalidates the merkle tree hashes, so
+# fixed bytes are enough to make the file data unverifiable.
+descblk=$(get_descriptor_block)
+_scratch_xfs_db -x -c "path /a" -c "dblock $descblk" \
+	-c "write fill 8 3 1" -c "write fill 0xff 80 8" >> $seqres.full
 _scratch_mount
 cat_victim
 run_scrub -n
@@ -157,6 +170,8 @@ run_scrub -n
 echo "Part 10: Run repair which will not help" | tee -a $seqres.full
 run_scrub
 cat_victim
+[ $(_fsv_count_extents_past_eof $VICTIM_FILE) -gt 0 ] && \
+	echo "extents past EOF retained"
 run_scrub -n
 
 # success, all done

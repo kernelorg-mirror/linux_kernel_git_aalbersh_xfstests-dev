@@ -330,6 +330,33 @@ _fsv_can_enable()
 }
 
 #
+# _fsv_count_extents_past_eof - Count the data fork extents of @file that
+# end at or past EOF
+#
+# XFS stores the fsverity Merkle tree and descriptor in data fork extents
+# past EOF, so this can be used to check that repair freed them or left them
+# alone.  The filesystem must be mounted.  The extent count is printed to
+# stdout.
+#
+# Logical block numbers in xfs_io fiemap output are in 512-byte units.  EOF
+# is rounded up to a whole filesystem block so that the file's own data
+# extents are never counted.  Extents are counted by their end block because
+# with a large filesystem block size the last data extent and the first
+# metadata extent can be merged into a single extent.
+#
+_fsv_count_extents_past_eof()
+{
+	local file=$1
+	local blkbb=$(( $(stat -f -c %S "$file") / 512 ))
+	local eofbb=$(( (($(_get_filesize "$file") + blkbb * 512 - 1) /
+			(blkbb * 512)) * blkbb ))
+
+	$XFS_IO_PROG -r -c "fiemap" "$file" | _filter_xfs_io_fiemap | \
+		tee -a $seqres.full | \
+		awk -v eofbb=$eofbb '{ if ($2 >= eofbb) n++ } END { print n + 0 }'
+}
+
+#
 # _fsv_scratch_corrupt_bytes - Write some bytes to a file, bypassing the filesystem
 #
 # Write the bytes sent on stdin to the given offset in the given file, but do so
