@@ -1,0 +1,25 @@
+QA output created by 2005
+
+# fsverity flag on a realtime file with a large rt extent size
+extents past EOF exist
+md5sum: SCRATCH_MNT/rt_file: Structure needs cleaning
+Corruption detected.
+file contents matched
+realtime flag still set
+fsverity flag cleared
+extents past EOF freed
+
+# fsverity flag combined with the DAX flag
+Corruption detected.
+file contents matched
+DAX flag cleared
+fsverity flag still set
+fsverity digest matched
+
+# fsverity flag without the verity feature
+extents past EOF exist
+md5sum: SCRATCH_MNT/feat_file: Structure needs cleaning
+Corruption detected.
+file contents matched
+fsverity flag cleared
+extents past EOF freed

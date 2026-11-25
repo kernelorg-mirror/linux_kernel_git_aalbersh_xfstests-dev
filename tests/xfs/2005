@@ -1,0 +1,164 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Red Hat.  All Rights Reserved.
+#
+# FS QA Test No. 2005
+#
+# Test online repair of fsverity inode flag combinations that cannot be
+# created through the ioctl interface, since fsverity enable refuses them:
+#
+#  - the fsverity flag on a realtime file with a realtime extent size
+#    larger than one filesystem block.  Repair must keep the realtime
+#    flag, clear the fsverity flag, and free the extents past EOF.
+#
+#  - the fsverity flag combined with the DAX flag.  Repair must clear
+#    the DAX flag and leave fsverity working.
+#
+#  - the fsverity flag on a filesystem without the verity feature.
+#    Repair must clear the flag but keep the extents past EOF.
+#
+. ./common/preamble
+_begin_fstest auto quick verity online_repair realtime
+
+# Override the default cleanup function.
+_cleanup()
+{
+	cd /
+	_restore_fsverity_signatures
+	rm -f $tmp.*
+}
+
+# Import common functions.
+. ./common/filter
+. ./common/verity
+
+# real QA test starts here
+
+_require_realtime
+_require_xfs_io_command "scrub"
+_require_xfs_io_command "repair"
+_require_xfs_io_command "chattr"
+_require_xfs_io_command "fiemap"
+_require_xfs_db_command "write"
+_require_scratch_verity
+_disable_fsverity_signatures
+
+# XFS_SB_FEAT_RO_COMPAT_VERITY
+SB_ROCOMPAT_VERITY=16
+
+# Repair the given inode and check that it is no longer corrupt.
+repair_inode()
+{
+	local ino=$1
+	local gen=$2
+
+	$XFS_IO_PROG -c "scrub inode $ino $gen" $SCRATCH_MNT
+	$XFS_IO_PROG -x -c "repair inode $ino $gen" $SCRATCH_MNT
+	$XFS_IO_PROG -c "scrub inode $ino $gen" $SCRATCH_MNT
+}
+
+# Format with the verity feature, a realtime device, and a realtime
+# extent size of four filesystem blocks so that fsverity cannot be
+# enabled on realtime files.  Reflink is disabled because repair forces
+# the reflink flag on regular files, which realtime files cannot have on
+# filesystems without rtreflink.  Reverse mapping is enabled because
+# inode repair discovers the realtime flag from the reverse mappings.
+_scratch_mkfs -m reflink=0,rmapbt=1 -i verity -r extsize=4b >> $seqres.full
+_scratch_mount
+blksz=$(_get_block_size $SCRATCH_MNT)
+
+# The verity files below are one million bytes large so that the fsverity
+# metadata does not start exactly at EOF.
+
+_fsv_scratch_begin_subtest "fsverity flag on a realtime file with a large rt extent size"
+rt_file=$SCRATCH_MNT/rt_file
+$XFS_IO_PROG -f -c 'chattr +r' -c "pwrite -S 0x58 0 $((4 * blksz))" \
+	-c fsync $rt_file >> $seqres.full
+# Unwritten extents past EOF stand in for the Merkle tree that fsverity
+# would have created.
+$XFS_IO_PROG -c "falloc -k $((4 * blksz)) $((8 * blksz))" -c fsync \
+	$rt_file >> $seqres.full
+rt_md5=$(md5sum $rt_file | awk '{print $1}')
+rt_ino=$(stat -c %i $rt_file)
+[ $(_fsv_count_extents_past_eof $rt_file) -gt 0 ] && echo "extents past EOF exist"
+
+_scratch_unmount
+rt_gen=$(_scratch_xfs_get_metadata_field core.gen "inode $rt_ino")
+_scratch_xfs_db -x -c "inode $rt_ino" -c "write v3.verity 1" \
+	>> $seqres.full 2>&1
+_scratch_mount
+
+# The dinode verifier rejects this inode.
+md5sum $rt_file 2>&1 | _filter_scratch
+
+repair_inode $rt_ino $rt_gen
+
+[ "$(md5sum $rt_file | awk '{print $1}')" = "$rt_md5" ] && \
+	echo "file contents matched"
+_test_inode_flag realtime $rt_file && echo "realtime flag still set"
+_test_inode_flag verity $rt_file || echo "fsverity flag cleared"
+[ $(_fsv_count_extents_past_eof $rt_file) -eq 0 ] && echo "extents past EOF freed"
+
+_fsv_scratch_begin_subtest "fsverity flag combined with the DAX flag"
+mix_file=$SCRATCH_MNT/mix_file
+head -c 1000000 /dev/urandom > $mix_file
+_fsv_enable $mix_file >> $seqres.full
+mix_digest=$(_fsv_measure $mix_file)
+mix_md5=$(md5sum $mix_file | awk '{print $1}')
+mix_ino=$(stat -c %i $mix_file)
+
+_scratch_unmount
+mix_gen=$(_scratch_xfs_get_metadata_field core.gen "inode $mix_ino")
+_scratch_xfs_db -x -c "inode $mix_ino" -c "write v3.dax 1" \
+	>> $seqres.full 2>&1
+_scratch_mount
+
+repair_inode $mix_ino $mix_gen
+
+[ "$(md5sum $mix_file | awk '{print $1}')" = "$mix_md5" ] && \
+	echo "file contents matched"
+_test_inode_flag dax $mix_file || echo "DAX flag cleared"
+_test_inode_flag verity $mix_file && echo "fsverity flag still set"
+[ "$(_fsv_measure $mix_file)" = "$mix_digest" ] && \
+	echo "fsverity digest matched"
+
+_fsv_scratch_begin_subtest "fsverity flag without the verity feature"
+feat_file=$SCRATCH_MNT/feat_file
+head -c 1000000 /dev/urandom > $feat_file
+_fsv_enable $feat_file >> $seqres.full
+feat_md5=$(md5sum $feat_file | awk '{print $1}')
+feat_ino=$(stat -c %i $feat_file)
+[ $(_fsv_count_extents_past_eof $feat_file) -gt 0 ] && echo "extents past EOF exist"
+
+_scratch_unmount
+feat_gen=$(_scratch_xfs_get_metadata_field core.gen "inode $feat_ino")
+rocompat=$(_scratch_xfs_get_metadata_field features_ro_compat "sb 0")
+_scratch_xfs_db -x -c "sb 0" \
+	-c "write features_ro_compat $((rocompat & ~SB_ROCOMPAT_VERITY))" \
+	>> $seqres.full 2>&1
+_scratch_mount
+
+# The dinode verifier rejects this inode.
+md5sum $feat_file 2>&1 | _filter_scratch
+
+repair_inode $feat_ino $feat_gen
+
+[ "$(md5sum $feat_file | awk '{print $1}')" = "$feat_md5" ] && \
+	echo "file contents matched"
+_test_inode_flag verity $feat_file || echo "fsverity flag cleared"
+# Repair itself must not free the fsverity metadata, but with the flag
+# cleared the inode no longer protects its post-EOF extents, and they
+# are freed when the scrubbed inode is evicted from the icache.
+[ $(_fsv_count_extents_past_eof $feat_file) -eq 0 ] && \
+	echo "extents past EOF freed"
+
+# Restore the verity feature bit.
+_scratch_unmount
+_scratch_xfs_db -x -c "sb 0" -c "write features_ro_compat $rocompat" \
+	>> $seqres.full 2>&1
+
+_check_scratch_fs
+
+# success, all done
+status=0
+exit
